@@ -1,6 +1,6 @@
 <script setup>
+import { ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { watch, ref } from 'vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -9,22 +9,60 @@ const domain = ref('')
 const loading = ref(false)
 const sections = ref([])
 
+//
+// Router trigger (input → URL)
+//
 function runFromInput() {
   if (!domain.value) return
-  router.push(`/${domain.value}`)
+
+  router.push({
+    path: `/${domain.value.trim()}`
+  })
 }
 
+//
+// Watch route ONLY (single source of truth)
+//
 watch(
   () => route.params.domain,
-  (newDomain) => {
-    if (newDomain) {
-      domain.value = newDomain
-      runCheck()
+  async (newDomain) => {
+    if (!newDomain) return
+
+    domain.value = newDomain
+    loading.value = true
+    sections.value = []
+
+    const exists = await checkDomainExists(newDomain)
+
+    if (!exists) {
+      sections.value.push({
+        title: 'Domain not found',
+        summary: 'This domain does not appear to exist',
+        status: 'bad',
+        tests: [
+          createTest(
+            'DNS resolution',
+            'Checks if the domain resolves',
+            'No valid DNS records found',
+            'bad'
+          ),
+        ],
+      })
+
+      loading.value = false
+      return
     }
+
+    await runFullAnalysis(newDomain)
+
+    loading.value = false
   },
   { immediate: true }
 )
 
+//
+// DNS helper
+//
 async function doh(name, type) {
   const res = await fetch(
     `https://cloudflare-dns.com/dns-query?name=${name}&type=${type}`,
@@ -38,26 +76,25 @@ async function doh(name, type) {
   return res.json()
 }
 
+//
+// Domain existence check
+//
 async function checkDomainExists(domain) {
   try {
     const res = await doh(domain, 'A')
 
-    // NXDOMAIN = domain does not exist
-    if (res.Status === 3) {
-      return false
-    }
-
-    // other failure states
-    if (res.Status !== 0 && res.Status !== 2) {
-      return false
-    }
+    if (res.Status === 3) return false
+    if (res.Status !== 0 && res.Status !== 2) return false
 
     return true
-  } catch (e) {
+  } catch {
     return false
   }
 }
 
+//
+// TXT parsing
+//
 function parseTXT(data) {
   if (!data.Answer) return []
 
@@ -66,22 +103,37 @@ function parseTXT(data) {
     .map(r => r.data.replace(/\"/g, ''))
 }
 
-function createTest(
-  title,
-  description,
-  value,
-  status
-) {
-  return {
-    title,
-    description,
-    value,
-    status,
-  }
+function createTest(title, description, value, status) {
+  return { title, description, value, status }
 }
 
 //
+// ===========================
+// ANALYSIS PIPELINE
+// ===========================
+//
+
+async function runFullAnalysis(domainName) {
+  const spf = await analyseSPF(domainName)
+  sections.value.push(buildSPFSection(spf))
+
+  const dmarc = await analyseDMARC(domainName)
+  sections.value.push(buildDMARCSection(dmarc))
+
+  const dkim = await analyseDKIM(domainName)
+  sections.value.push(buildDKIMSection(dkim))
+
+  const dnssec = await analyseDNSSEC(domainName)
+  sections.value.push(buildDNSSECSection(dnssec))
+
+  const stale = await analyseStale(domainName)
+  sections.value.push(buildStaleSection(stale))
+}
+
+//
+// ===========================
 // SPF
+// ===========================
 //
 
 async function analyseSPF(domain) {
@@ -106,46 +158,71 @@ async function analyseSPF(domain) {
     ? /^v=spf1\s.+/.test(spf)
     : false
 
-  const includeChecks = []
-
-  for (const include of includes) {
-    const includeDomain = include[1]
-
-    try {
-      const lookup = await doh(
-        includeDomain,
-        'TXT'
-      )
-
-      includeChecks.push({
-        domain: includeDomain,
-        valid: !!lookup.Answer?.length,
-      })
-    } catch {
-      includeChecks.push({
-        domain: includeDomain,
-        valid: false,
-      })
-    }
-  }
-
-  const includeIssues = includeChecks.filter(
-    i => !i.valid
-  )
-
   return {
     spf,
     spfCount: spfRecords.length,
     includeCount: includes.length,
     all: allMatch ? allMatch[1] : null,
     validSyntax,
-    includeChecks,
-    includeIssues,
+  }
+}
+
+function buildSPFSection(spf) {
+  return {
+    title: 'SPF',
+    summary: 'SPF configuration checks completed',
+    info: [
+      {
+        title: 'What is SPF?',
+        text:
+          'Sender Policy Framework (SPF) is an email-authentication technique used to prevent attackers from sending email on behalf of your domain. SPF allows you to publish authorised mail servers and works alongside DKIM and DMARC.',
+      },
+    ],
+    status: spf.spf ? 'good' : 'bad',
+
+    tests: [
+      createTest(
+        'Resolved SPF record',
+        'Displays the SPF TXT record returned by DNS',
+        spf.spf || 'No SPF record detected',
+        spf.spf ? 'good' : 'bad'
+      ),
+
+      createTest(
+        'Is there a single SPF record?',
+        'Checks whether exactly one SPF TXT record exists',
+        `${spf.spfCount} SPF record(s) found`,
+        spf.spfCount === 1 ? 'good' : 'bad'
+      ),
+
+      createTest(
+        'Valid SPF syntax',
+        'Checks SPF formatting',
+        spf.validSyntax ? 'Valid SPF syntax detected' : 'Invalid SPF syntax detected',
+        spf.validSyntax ? 'good' : 'bad'
+      ),
+
+      createTest(
+        'Has enforcement rule',
+        'Checks for ~all or -all',
+        spf.all ? `${spf.all}all` : 'No all qualifier found',
+        spf.all === '-' || spf.all === '~' ? 'good' : 'warn'
+      ),
+
+      createTest(
+        'Include lookups count',
+        'SPF DNS include usage',
+        `${spf.includeCount} include lookups`,
+        spf.includeCount < 10 ? 'good' : 'warn'
+      ),
+    ],
   }
 }
 
 //
+// ===========================
 // DMARC
+// ===========================
 //
 
 async function analyseDMARC(domain) {
@@ -155,9 +232,7 @@ async function analyseDMARC(domain) {
     t.includes('v=DMARC1')
   )
 
-  const policy = rec?.match(
-    /p=(none|quarantine|reject)/
-  )
+  const policy = rec?.match(/p=(none|quarantine|reject)/)
 
   return {
     record: rec,
@@ -165,56 +240,106 @@ async function analyseDMARC(domain) {
   }
 }
 
-//
-// DKIM
-//
-
-async function checkDKIMSelector(
-  domain,
-  selector
-) {
-  const d = await doh(
-    `${selector}._domainkey.${domain}`,
-    'TXT'
-  )
-
-  const records = parseTXT(d)
-
+function buildDMARCSection(dmarc) {
   return {
-    selector,
-    found: records.length > 0,
-    record:
-      records[0] ||
-      'No DKIM record found',
+    title: 'DMARC',
+    summary: 'DMARC policy checks completed',
+    info: [
+      {
+        title: 'What is DMARC?',
+        text:
+          "Anti-spoofing is about making it difficult for fake emails to be sent from your organisation's email address. DMARC is the key anti-spoofing control that organisations should implement, working alongside SPF and DKIM.\n\nDMARC allows domain owners to tell receiving mail servers how to handle email that fails authentication checks. It also provides reporting so organisations can understand how their email is being used and whether unauthorised systems are attempting to send email on their behalf.",
+      },
+    ],
+    status: dmarc.record ? 'good' : 'bad',
+
+    tests: [
+      createTest(
+        'Record exists',
+        'Checks if DMARC record exists',
+        dmarc.record || 'No DMARC record detected',
+        dmarc.record ? 'good' : 'bad'
+      ),
+
+      createTest(
+        'Policy enforcement',
+        'Checks reject/quarantine policy',
+        dmarc.policy || 'Unknown',
+        dmarc.policy === 'reject' || dmarc.policy === 'quarantine'
+          ? 'good'
+          : 'warn'
+      ),
+    ],
   }
 }
 
+//
+// ===========================
+// DKIM
+// ===========================
+//
+
 async function analyseDKIM(domain) {
-  const selectors = [
-    'default',
-    'selector1',
-    'selector2',
-    'google',
-    'k1',
-    'dkim',
-  ]
+  const selectors = ['default', 'selector1', 'selector2', 'google', 'dkim']
 
   const results = []
 
   for (const selector of selectors) {
-    results.push(
-      await checkDKIMSelector(
-        domain,
-        selector
-      )
-    )
+    const d = await doh(`${selector}._domainkey.${domain}`, 'TXT')
+    const records = parseTXT(d)
+
+    results.push({
+      selector,
+      found: records.length > 0,
+      record: records[0] || null,
+    })
   }
 
   return results
 }
 
+function buildDKIMSection(dkim) {
+  const found = dkim.filter(d => d.found)
+
+  return {
+    title: 'DKIM',
+    info: [
+      {
+        title: 'What is DKIM?',
+        text:
+          'DomainKeys Identified Mail (DKIM) is an email authentication standard that allows organisations to digitally sign outbound email messages. Receiving mail servers can validate the signature to confirm that the email genuinely came from your domain and was not modified during transit.\n\nDKIM works alongside SPF and DMARC as part of a layered anti-spoofing and email security strategy.',
+      },
+    ],
+    summary: found.length
+      ? 'DKIM selector checks completed'
+      : 'No DKIM selectors found',
+
+    status: found.length ? 'good' : 'warn',
+
+    tests: found.length
+      ? found.map(s =>
+          createTest(
+            s.selector,
+            'Checks DKIM selector',
+            s.record,
+            'good'
+          )
+        )
+      : [
+          createTest(
+            'DKIM',
+            'Common selectors tested',
+            'No DKIM selectors found',
+            'warn'
+          ),
+        ],
+  }
+}
+
 //
+// ===========================
 // DNSSEC
+// ===========================
 //
 
 async function analyseDNSSEC(domain) {
@@ -229,8 +354,33 @@ async function analyseDNSSEC(domain) {
   }
 }
 
+function buildDNSSECSection(dnssec) {
+  return {
+    title: 'DNSSEC',
+    summary: 'DNSSEC validation checks completed',
+    info: [
+      {
+        title: 'What is DNSSEC?',
+        text:
+          'Domain Name System Security Extensions (DNSSEC) is a security feature that protects DNS responses from tampering and spoofing. DNSSEC uses cryptographic signatures to verify that DNS records returned to clients are authentic and have not been altered in transit.\n\nWithout DNSSEC, attackers may be able to manipulate DNS responses and redirect users or services to malicious destinations.',
+      },
+    ],
+    status: dnssec.validated ? 'good' : 'warn',
+    tests: [
+      createTest(
+        'DS records',
+        'Checks DS records',
+        dnssec.hasDS ? 'Present' : 'Missing',
+        dnssec.hasDS ? 'good' : 'warn'
+      ),
+    ],
+  }
+}
+
 //
-// Known stale records
+// ===========================
+// STALE RECORDS
+// ===========================
 //
 
 async function analyseStale(domain) {
@@ -245,428 +395,75 @@ async function analyseStale(domain) {
   }
 
   return {
-    sipTls: await srv(
-      `_sip._tls.${domain}`
-    ),
+    // Skype / SIP legacy
+    sipTls: await srv(`_sip._tls.${domain}`),
+    sip: await cname(`sip.${domain}`),
 
-    sip: await cname(
-      `sip.${domain}`
-    ),
+    // Lync / Skype for Business discovery
+    lyncdiscover: await cname(`lyncdiscover.${domain}`),
 
-    lyncdiscover: await cname(
-      `lyncdiscover.${domain}`
-    ),
+    // Federation (Skype for Business hybrid)
+    federation: await srv(`_sipfederationtls._tcp.${domain}`),
 
-    federation: await srv(
-      `_sipfederationtls._tcp.${domain}`
-    ),
-
-    msoid: await cname(
-      `msoid.${domain}`
-    ),
+    // Microsoft identity legacy
+    msoid: await cname(`msoid.${domain}`),
   }
 }
 
-//
-// Run checks
-//
+function buildStaleSection(stale) {
+  const tests = [
+    {
+      key: '_sip._tls',
+      desc: 'Legacy SIP TLS SRV record',
+      value: stale.sipTls,
+    },
+    {
+      key: 'sip',
+      desc: 'Legacy SIP CNAME record',
+      value: stale.sip,
+    },
+    {
+      key: 'lyncdiscover',
+      desc: 'Legacy Lync discovery record',
+      value: stale.lyncdiscover,
+    },
+    {
+      key: '_sipfederationtls._tcp',
+      desc: 'Legacy federation SRV record',
+      value: stale.federation,
+    },
+    {
+      key: 'msoid',
+      desc: 'Legacy Microsoft identity record',
+      value: stale.msoid,
+    },
+  ]
 
-async function runCheck() {
-  if (!domain.value) return
-  router.push(`/${domain.value}`)
+  const found = tests.some(t => t.value.length)
 
-  loading.value = true
-  sections.value = []
+  return {
+    title: 'Known Stale DNS Records',
+    summary: 'Legacy Microsoft 365 / Skype for Business records checked',
+    status: found ? 'warn' : 'good',
 
-
-  const exists = await checkDomainExists(domain.value)
-
-  if (!exists) {
-    sections.value.push({
-      title: 'Domain not found',
-      summary: 'This domain does not appear to exist',
-      status: 'bad',
-      tests: [
-        createTest(
-          'DNS resolution',
-          'Checks NS records',
-          'No NS records found for this domain',
-          'bad'
-        ),
-      ],
-    })
-
-    loading.value = false
-    return
-  }
-
-  try {
-    //
-    // SPF
-    //
-
-    const spf = await analyseSPF(
-      domain.value
-    )
-
-    sections.value.push({
-      title: 'SPF',
-
-      summary:
-        'SPF configuration checks completed',
-
-      info: [
-        {
-          title: 'What is SPF?',
-          text:
-            'Sender Policy Framework (SPF) is an email-authentication technique used to prevent attackers from sending email on behalf of your domain. SPF allows you to publish authorised mail servers and works alongside DKIM and DMARC.',
-        },
-      ],
-
-      status: spf.spf
-        ? 'good'
-        : 'bad',
-
-      tests: [
-        createTest(
-          'Resolved SPF record',
-          'Displays the SPF TXT record returned by DNS',
-          spf.spf ||
-            'No SPF record detected',
-          spf.spf
-            ? 'good'
-            : 'bad'
-        ),
-
-        createTest(
-          'Is there a single SPF record?',
-          'Checks whether exactly one SPF TXT record exists',
-          `${spf.spfCount} SPF record(s) found`,
-          spf.spfCount === 1
-            ? 'good'
-            : 'bad'
-        ),
-
-        createTest(
-          'Are the tags and values used valid?',
-          'Checks SPF syntax and formatting',
-          spf.validSyntax
-            ? 'Valid SPF syntax detected'
-            : 'Invalid SPF syntax detected',
-          spf.validSyntax
-            ? 'good'
-            : 'bad'
-        ),
-
-        createTest(
-          'Is there a strong ending to the SPF record (ie -all or ~all)?',
-          'Checks the SPF enforcement qualifier',
-          spf.all
-            ? `${spf.all}all`
-            : 'No all qualifier found',
-          spf.all === '-' ||
-            spf.all === '~'
-            ? 'good'
-            : 'warn'
-        ),
-
-        createTest(
-          'Are the referenced records free of syntax issues?',
-          'Checks include: references resolve correctly',
-          spf.includeIssues.length === 0
-            ? 'All referenced include records resolved successfully'
-            : spf.includeIssues
-                .map(i => i.domain)
-                .join(', '),
-          spf.includeIssues.length === 0
-            ? 'good'
-            : 'warn'
-        ),
-
-        createTest(
-          'Do all the lookups to other DNS records work?',
-          'Checks referenced SPF include lookups',
-          `${spf.includeChecks.filter(i => i.valid).length}/${spf.includeChecks.length} lookups succeeded`,
-          spf.includeIssues.length === 0
-            ? 'good'
-            : 'warn'
-        ),
-
-        createTest(
-          'Is the number of DNS lookups under the limit of 10?',
-          'SPF permits a maximum of 10 DNS-based lookups',
-          `${spf.includeCount} include lookups detected`,
-          spf.includeCount < 10
-            ? 'good'
-            : 'warn'
-        ),
-      ],
-    })
-
-    //
-    // DMARC
-    //
-
-    const dmarc =
-      await analyseDMARC(
-        domain.value
-      )
-
-    sections.value.push({
-      title: 'DMARC',
-
-      summary:
-        'DMARC policy checks completed',
-
-      info: [
-        {
-          title: 'What is DMARC?',
-          text:
-            "Anti-spoofing is about making it difficult for fake emails to be sent from your organisation's email address. DMARC is the key anti-spoofing control that organisations should implement, working alongside SPF and DKIM.\n\nDMARC allows domain owners to tell receiving mail servers how to handle email that fails authentication checks. It also provides reporting so organisations can understand how their email is being used and whether unauthorised systems are attempting to send email on their behalf.",
-        },
-      ],
-
-      status: dmarc.record
-        ? 'good'
-        : 'bad',
-
-      tests: [
-        createTest(
-          'Record exists',
-          'Checks if a DMARC record exists',
-          dmarc.record ||
-            'No DMARC record detected',
-          dmarc.record
-            ? 'good'
-            : 'bad'
-        ),
-
-        createTest(
-          'Policy is enforced',
-          'Checks for reject or quarantine policy',
-          dmarc.policy ||
-            'Unknown',
-          dmarc.policy ===
-            'reject' ||
-            dmarc.policy ===
-              'quarantine'
-            ? 'good'
-            : 'warn'
-        ),
-      ],
-    })
-
-    //
-    // DKIM
-    //
-
-    const dkim =
-      await analyseDKIM(
-        domain.value
-      )
-
-    const foundDKIM =
-      dkim.filter(
-        selector =>
-          selector.found
-      )
-
-    sections.value.push({
-      title: 'DKIM',
-
-      summary: foundDKIM.length
-        ? 'DKIM selector checks completed'
-        : 'No common DKIM selectors found',
-
-      info: [
-        {
-          title: 'What is DKIM?',
-          text:
-            'DomainKeys Identified Mail (DKIM) is an email authentication standard that allows organisations to digitally sign outbound email messages. Receiving mail servers can validate the signature to confirm that the email genuinely came from your domain and was not modified during transit.\n\nDKIM works alongside SPF and DMARC as part of a layered anti-spoofing and email security strategy.',
-        },
-      ],
-
-      status: foundDKIM.length
-        ? 'good'
-        : 'warn',
-
-      tests: foundDKIM.length
-        ? foundDKIM.map(
-            selector =>
-              createTest(
-                selector.selector,
-                'Checks whether the DKIM selector exists',
-                selector.record,
-                'good'
-              )
-          )
-        : [
-            createTest(
-              'DKIM selectors',
-              'Checks common DKIM selectors',
-              'No common DKIM selectors detected',
-              'warn'
-            ),
-          ],
-    })
-
-    //
-    // DNSSEC
-    //
-
-    const dnssec =
-      await analyseDNSSEC(
-        domain.value
-      )
-
-    sections.value.push({
-      title: 'DNSSEC',
-
-      summary:
-        'DNSSEC validation checks completed',
-
-      info: [
-        {
-          title: 'What is DNSSEC?',
-          text:
-            'Domain Name System Security Extensions (DNSSEC) is a security feature that protects DNS responses from tampering and spoofing. DNSSEC uses cryptographic signatures to verify that DNS records returned to clients are authentic and have not been altered in transit.\n\nWithout DNSSEC, attackers may be able to manipulate DNS responses and redirect users or services to malicious destinations.',
-        },
-      ],
-
-      status: dnssec.validated
-        ? 'good'
-        : 'warn',
-
-      tests: [
-        createTest(
-          'DS records present',
-          'Checks whether DS records exist',
-          dnssec.hasDS
-            ? 'Present'
-            : 'Not found',
-          dnssec.hasDS
-            ? 'good'
-            : 'warn'
-        ),
-
-        createTest(
-          'DNSKEY records present',
-          'Checks whether DNSKEY records exist',
-          dnssec.hasDNSKEY
-            ? 'Present'
-            : 'Not found',
-          dnssec.hasDNSKEY
-            ? 'good'
-            : 'warn'
-        ),
-
-        createTest(
-          'DNSSEC validated',
-          'Checks AD validation flag',
-          dnssec.validated
-            ? 'Validated'
-            : 'Not validated',
-          dnssec.validated
-            ? 'good'
-            : 'warn'
-        ),
-      ],
-    })
-
-    //
-    // Known stale records
-    //
-
-    const stale =
-      await analyseStale(
-        domain.value
-      )
-
-    const staleTests = [
+    info: [
       {
-        key: '_sip._tls',
-        desc:
-          'Legacy SIP SRV record',
-        value: stale.sipTls,
+        title: 'What are Known Stale DNS Records?',
+        text:
+          'Legacy Microsoft 365, Skype for Business and Lync DNS records are often left behind after migrations or service retirements. These stale records may expose unnecessary services, reveal historic infrastructure information, or create confusion during troubleshooting.\n\nReviewing and removing unused DNS records helps reduce attack surface, improves DNS hygiene, and ensures only actively used services remain publicly discoverable.',
       },
+    ],
 
-      {
-        key: 'sip',
-        desc:
-          'Legacy SIP CNAME record',
-        value: stale.sip,
-      },
-
-      {
-        key: 'lyncdiscover',
-        desc:
-          'Legacy discovery record',
-        value:
-          stale.lyncdiscover,
-      },
-
-      {
-        key:
-          '_sipfederationtls._tcp',
-        desc:
-          'Legacy federation SRV record',
-        value:
-          stale.federation,
-      },
-
-      {
-        key: 'msoid',
-        desc:
-          'Legacy identity record',
-        value: stale.msoid,
-      },
-    ]
-
-    const staleFound =
-      staleTests.some(
-        t => t.value.length
+    tests: tests.map(t =>
+      createTest(
+        t.key,
+        t.desc,
+        t.value.length
+          ? JSON.stringify(t.value)
+          : 'Not found',
+        t.value.length ? 'warn' : 'good'
       )
-
-    sections.value.push({
-      title:
-        'Known Stale DNS Records',
-
-      summary:
-        'Legacy Microsoft 365 / Skype for Business records checked',
-
-      info: [
-        {
-          title:
-            'What are Known Stale DNS Records?',
-          text:
-            'Legacy Microsoft 365, Skype for Business and Lync DNS records are often left behind after migrations or service retirements. These stale records may expose unnecessary services, reveal historic infrastructure information, or create confusion during troubleshooting.\n\nReviewing and removing unused DNS records helps reduce attack surface, improves DNS hygiene, and ensures only actively used services remain publicly discoverable.',
-        },
-      ],
-
-      status: staleFound
-        ? 'warn'
-        : 'good',
-
-      tests: staleTests.map(
-        test =>
-          createTest(
-            test.key,
-            test.desc,
-
-            test.value.length
-              ? JSON.stringify(
-                  test.value
-                )
-              : 'Not found',
-
-            test.value.length
-              ? 'warn'
-              : 'good'
-          )
-      ),
-    })
-  } finally {
-    loading.value = false
+    ),
   }
 }
 </script>
@@ -690,11 +487,11 @@ async function runCheck() {
         v-model="domain"
         placeholder="example.com"
         class="flex-1 p-4 rounded-xl border border-slate-300 bg-white shadow-sm"
-        @keyup.enter="runCheck"
+        @keyup.enter="runFromInput"
       />
 
       <button
-        @click="runCheck"
+        @click="runFromInput"
         class="px-6 py-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold shadow-sm"
       >
         {{
