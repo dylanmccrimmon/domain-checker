@@ -1,8 +1,9 @@
 <script setup>
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { watch, ref } from 'vue'
 
 const route = useRoute()
+const router = useRouter()
 
 const domain = ref('')
 const loading = ref(false)
