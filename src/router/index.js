@@ -1,4 +1,4 @@
-import { createRouter, createWebHistory } from 'vue-router'
+import { createRouter, createWebHashHistory } from 'vue-router'
 import App from '../App.vue'
 
 const routes = [
@@ -8,7 +8,9 @@ const routes = [
   },
 ]
 
-export default createRouter({
-  history: createWebHistory(import.meta.env.BASE_URL),
+const router = createRouter({
+  history: createWebHashHistory(),
   routes,
 })
+
+export default router

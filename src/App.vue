@@ -1,9 +1,8 @@
 <script setup>
-import { ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
+import { watch } from 'vue'
 
 const route = useRoute()
-const router = useRouter()
 
 const domain = ref('')
 const loading = ref(false)
@@ -16,11 +15,11 @@ function runFromInput() {
 
 watch(
   () => route.params.domain,
-  async (newDomain) => {
-    if (!newDomain) return
-
-    domain.value = newDomain
-    await runCheck()
+  (newDomain) => {
+    if (newDomain) {
+      domain.value = newDomain
+      runCheck()
+    }
   },
   { immediate: true }
 )
