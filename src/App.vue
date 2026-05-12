@@ -1,6 +1,6 @@
 <script setup>
 import { useRoute } from 'vue-router'
-import { watch } from 'vue'
+import { watch, ref } from 'vue'
 
 const route = useRoute()
 
